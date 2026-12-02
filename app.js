@@ -18,6 +18,7 @@ const API_BASE_URL = "https://localhost:8000";
 // ---------- DOM ----------
 const playerCountInput = document.getElementById("player-count");
 const playerNamesEl = document.getElementById("player-names");
+const gameModeEl = document.getElementById("game-mode");
 const startButton = document.getElementById("start-game");
 const setupStatusEl = document.getElementById("setup-status");
 const scoreboardEl = document.getElementById("scoreboard");
@@ -240,11 +241,11 @@ function renderScoreboard(players, order, mode) {
   const rows = order
     .map((playerIndex) => {
       const p = players[playerIndex];
-      const frames = framesForDisplay(p.rolls);
-      const cells = frames
-        .map((fr, idx) => `<td class="frame">${escapeHtml(frameRollLabels(fr, idx + 1))}</td>`)
-        .join("");
-      const total = calculateTotalScore(p.rolls);
+      const hasApiScoreboard = mode === "live" && Array.isArray(p.scoreboardTurns);
+      const cells = hasApiScoreboard
+        ? p.scoreboardTurns.map((turn) => `<td class="frame">${escapeHtml(turn.scoreText)}</td>`).join("")
+        : framesForDisplay(p.rolls).map((fr, idx) => `<td class="frame">${escapeHtml(frameRollLabels(fr, idx + 1))}</td>`).join("");
+      const total = hasApiScoreboard ? p.totalScore : calculateTotalScore(p.rolls);
 
       return `<tr>
         <th scope="row">${escapeHtml(p.name)}</th>
@@ -274,7 +275,7 @@ function renderScoreboard(players, order, mode) {
 }
 
 // ---------- turn-based scoring ----------
-let game = null; // { mode, order, players, currentOrderPosition }
+let game = null; // { mode, order, players, currentOrderPosition, isSubmitting }
 
 const BOWLING_TERMS = Object.freeze({
   strike: "STRIKE! All 10 pins down on first roll.",
@@ -376,10 +377,11 @@ function buildTurnEvent(player, infoBefore, knockedPins, infoAfter, justComplete
   // All extra UI metadata below is dropped so the request matches the contract.
   return {
     gameId: game?.gameId ?? null,
-    sessionId: game?.sessionId ?? null,
+    sessionId: null, // exactly one identifier is allowed by the API contract
     playerId: player.playerId,
     turnId: `F${infoBefore.frameNumber}`,
     scoreText: frameRollLabels(frameRolls, infoBefore.frameNumber),
+    outcome,
   };
 }
 
@@ -401,8 +403,29 @@ async function submitTurn(turnData) {
   }
 }
 
+function applyLiveScoreboard(data) {
+  if (!game || !data || !Array.isArray(data.players)) return;
+  for (const apiPlayer of data.players) {
+    const player = game.players.find((candidate) => candidate.playerId === apiPlayer.playerId);
+    if (!player) continue;
+    player.scoreboardTurns = apiPlayer.turns;
+    player.totalScore = apiPlayer.totalScore;
+  }
+}
+
+async function finishLiveGame() {
+  if (!game || game.mode !== "live") return;
+  const response = await fetch(`${API_BASE_URL}/api/game/finish`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Accept": "application/json" },
+    body: JSON.stringify({ gameId: game.gameId }),
+  });
+  if (!response.ok) throw new Error(`live API error: ${response.status}`);
+  applyLiveScoreboard(await response.json());
+}
+
 async function submitRoll(knockedPins, viaStrike = false) {
-  if (!game) return;
+  if (!game || game.isSubmitting) return;
   const pins = Number(knockedPins);
   const player = currentPlayer();
   if (!player) return;
@@ -428,7 +451,7 @@ async function submitRoll(knockedPins, viaStrike = false) {
     return;
   }
 
-  // local update; backend duplicate/out-of-order checks are NOT implemented here
+  // Keep partial frame input local. The API receives only a completed F1..F10 turn.
   player.rolls.push(pins);
   const infoAfter = sessionInfo(player);
   // detect completion of the frame just rolled in THIS submission
@@ -436,13 +459,36 @@ async function submitRoll(knockedPins, viaStrike = false) {
     infoAfter.frameNumber > infoBefore.frameNumber ||
     (infoBefore.frameNumber === TOTAL_FRAMES && infoAfter.isFrameComplete && !infoBefore.isFrameComplete);
   const event = buildTurnEvent(player, infoBefore, pins, infoAfter, justCompletedFrame);
+  if (game.mode === "live" && justCompletedFrame) {
+    game.isSubmitting = true;
+    renderTurnControls();
+    const result = await submitTurn(event);
+    game.isSubmitting = false;
+    if (!result.ok) {
+      player.rolls.pop();
+      turnStatusEl.textContent = `Turn was not saved: ${result.error ?? `API error ${result.status}`}.`;
+      renderScoreboard(game.players, game.order, game.mode);
+      renderTurnControls();
+      return;
+    }
+    applyLiveScoreboard(result.data);
+  }
+
   animateOutcome(event.outcome);
   turnStatusEl.textContent = `Submitted ${event.outcome}.`;
 
-  await submitTurn(event);
-
   renderScoreboard(game.players, game.order, game.mode);
   advanceTurn(justCompletedFrame);
+
+  if (justCompletedFrame && game.players.every(isPlayerComplete)) {
+    try {
+      await finishLiveGame();
+      renderScoreboard(game.players, game.order, game.mode);
+      turnStatusEl.textContent = "Game complete.";
+    } catch (err) {
+      turnStatusEl.textContent = `Game completed locally, but could not be finished in the API: ${err.message}`;
+    }
+  }
 }
 
 // replayable outcome animation + bowling terms
@@ -561,6 +607,7 @@ function renderTurnControls() {
   // strike shortcut only valid when all 10 pins are up (and not already complete)
   const canStrike = !isPlayerComplete(player) && !info.isFrameComplete && remaining === 10;
   strikeShortcutButton.disabled = !canStrike;
+  submitRollButton.disabled = game.isSubmitting || isPlayerComplete(player) || info.isFrameComplete;
 }
 
 function submitStrikeShortcut() {
@@ -612,7 +659,20 @@ async function startGame() {
     return;
   }
 
+  const mode = gameModeEl?.value === "live" ? "live" : "demo";
   setStatus("Starting game…");
+
+  if (mode === "demo") {
+    const players = shuffle(names).map((name, index) => ({ name, rolls: [], turnOrder: index + 1 }));
+    const order = players.map((_, index) => index);
+    game = { mode, order, players, currentOrderPosition: 0, isSubmitting: false };
+    renderScoreboard(players, order, mode);
+    scoreboardEl.hidden = false;
+    renderTurnControls();
+    animateRandomizingOrder();
+    setStatus("Demo game started. No API calls will be made.");
+    return;
+  }
 
   try {
     // Live: POST start first to create the session and capture ids.
@@ -633,6 +693,8 @@ async function startGame() {
       playerId: p.playerId, // stable Guid from start (NOT turnOrder)
       rolls: [],
       turnOrder: p.turnOrder,
+      scoreboardTurns: p.turns ?? Array.from({ length: TOTAL_FRAMES }, (_, index) => ({ turnId: `F${index + 1}`, scoreText: " " })),
+      totalScore: 0,
     }));
 
     // Order players by the API-assigned turnOrder so rendering matches the real order.
@@ -640,7 +702,7 @@ async function startGame() {
       .map((_, index) => index)
       .sort((a, b) => players[a].turnOrder - players[b].turnOrder);
 
-    game = { mode: "live", gameId: data.gameId, sessionId: data.sessionId, order, players, currentOrderPosition: 0 };
+    game = { mode: "live", gameId: data.gameId, sessionId: data.sessionId, order, players, currentOrderPosition: 0, isSubmitting: false };
 
     renderScoreboard(players, order, "live");
     scoreboardEl.hidden = false;

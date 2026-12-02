@@ -20,6 +20,14 @@
 
       <div id="player-names" class="player-names" aria-live="polite"></div>
 
+      <label>
+        Mode
+        <select id="game-mode">
+          <option value="demo">Demo (local only)</option>
+          <option value="live">Live (save to API)</option>
+        </select>
+      </label>
+
       <button id="start-game" type="button">Start game</button>
       <p id="setup-status" class="status" role="status" aria-live="polite"></p>
     </section>
@@ -92,10 +100,9 @@
     <section>
       <h3>What this lacks</h3>
       <ul>
-        <li>No backend in this slice; contract is defined in <code>docs/INSTRUCTIONS.md</code>.</li>
-        <li><strong>demo</strong> sends nothing to API; <strong>live</strong> uses <code>submitTurn</code>/<code>fetchLiveScoreboard</code> placeholders — wiring is the student task.</li>
+        <li><strong>demo</strong> sends nothing to the API; <strong>live</strong> saves completed frames to the bowling API.</li>
         <li>No persistence; refresh loses game.</li>
-        <li>No backend scoring verification implemented yet (scoring logic in this file is for demo).</li>
+        <li>In live mode, the backend validates frame scores and supplies the displayed total.</li>
       </ul>
     </section>
 
